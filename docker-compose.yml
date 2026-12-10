@@ -7,7 +7,6 @@
 #
 # Run "xhost +local:" first so the video window can appear.
 
-version: "2.3"
 
 services:
   faceid:
@@ -24,7 +23,7 @@ services:
 
     environment:
       - DISPLAY=${DISPLAY:-:0}     # screen to show the video window on
-
+      - QT_X11_NO_MITSHM=1
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix   # lets the video window appear
       - ./:/app                         # the project folder, available as /app
@@ -33,4 +32,4 @@ services:
     stdin_open: true
     tty: true
 
-    command: python identify_camera.py  # what runs on "docker-compose up"
+    command: python3 identify_camera.py  # what runs on "docker-compose up"
