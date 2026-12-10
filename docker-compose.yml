@@ -1,0 +1,36 @@
+# Runs the face identification project on the Jetson Nano.
+#
+#   docker-compose build          build the image (first time / after Dockerfile changes)
+#   docker-compose up             start live webcam identification
+#   docker-compose run --rm faceid bash    open a shell inside the container
+#   docker-compose down           stop and remove the container
+#
+# Run "xhost +local:" first so the video window can appear.
+
+version: "2.3"
+
+services:
+  faceid:
+    build: .                 # build from the Dockerfile in this folder
+    image: faceid-image      # name for the built image
+    container_name: faceid
+
+    runtime: nvidia          # GPU access
+    network_mode: host       # use the Nano's network (avoids a bridge error on some Nano kernels)
+    ipc: host
+
+    devices:
+      - /dev/video0:/dev/video0    # webcam (add the ToF camera here later)
+
+    environment:
+      - DISPLAY=${DISPLAY:-:0}     # screen to show the video window on
+
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix   # lets the video window appear
+      - ./:/app                         # the project folder, available as /app
+
+    working_dir: /app
+    stdin_open: true
+    tty: true
+
+    command: python identify_camera.py  # what runs on "docker-compose up"
