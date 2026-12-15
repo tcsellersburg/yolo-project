@@ -27,6 +27,7 @@ FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
 YOLO_IMG_SIZE = 416        # 320 is faster, 640 more accurate
 RECOGNIZE_EVERY_S = 0.5    # re-identify faces at most this often (seconds)
+MAX_DETECT_FPS = 15        # cap on face detection speed; frees the processor for smooth video
 SHOW_STATS = True          # show camera and detection speed in the corner
 
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
@@ -80,6 +81,7 @@ class FaceWorker:
         self.detector = YOLO(FACE_MODEL)
         self.results = []              # list of ((top, right, bottom, left), name)
         self.detect_fps = 0.0
+        self.last_start = 0.0
         self.lock = threading.Lock()
         self.running = True
         threading.Thread(target=self._run, daemon=True).start()
@@ -118,15 +120,29 @@ class FaceWorker:
         return names
 
     def _run(self):
+        try:
+            self._loop()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def _loop(self):
         last_id, last_recognize = -1, 0.0
         previous = []
         while self.running:
+            # Cap the detection rate so the video and camera threads get processor time.
+            # Waiting happens before reading, so detection always uses the newest frame.
+            wait = (1.0 / MAX_DETECT_FPS) - (time.time() - self.last_start)
+            if wait > 0:
+                time.sleep(wait)
+
             frame_id, frame = self.camera.read()
             if frame is None or frame_id == last_id:
                 time.sleep(0.002)
                 continue
             last_id = frame_id
             start = time.time()
+            self.last_start = start
 
             result = self.detector(frame, imgsz=YOLO_IMG_SIZE, device=DEVICE, verbose=False)[0]
             boxes = result.boxes.xyxy.cpu().numpy().astype(int)
@@ -179,14 +195,17 @@ def main():
     cam = Camera(CAMERA, FRAME_WIDTH, FRAME_HEIGHT)
     worker = FaceWorker(cam, known_names, known_encodings)
 
+    window = "Face ID (press q to quit)"
+    cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
+
     last_id = -1
     cam_fps, last_time = 0.0, time.time()
+    reason = "unknown"
     try:
         while True:
             frame_id, frame = cam.read()
             if frame is None or frame_id == last_id:
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
+                time.sleep(0.002)          # wait for the next camera frame
                 continue
             last_id = frame_id
             frame = frame.copy()
@@ -207,12 +226,15 @@ def main():
                 cv2.putText(frame, f"Video {cam_fps:.0f} FPS | Detect {detect_fps:.0f} FPS",
                             (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
 
-            cv2.imshow("Face ID (press q to quit)", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            cv2.imshow(window, frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                reason = "q pressed"
                 break
     except KeyboardInterrupt:
-        pass
+        reason = "Ctrl+C pressed"
     finally:
+        print("Stopped:", reason, flush=True)
         worker.stop()
         cam.release()
         cv2.destroyAllWindows()
