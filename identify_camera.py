@@ -19,6 +19,7 @@ from ultralytics import YOLO
 # ---------------------------------------------------------------------------
 # SETTINGS
 # ---------------------------------------------------------------------------
+# TensorRT engine (faster on the Jetson) if it has been exported, otherwise the regular model
 FACE_MODEL = "yolov11n-face.engine" if Path("yolov11n-face.engine").exists() else "yolov11n-face.pt"
 KNOWN_DIR = Path("known_faces")
 TOLERANCE = 0.5            # lower = stricter matching
