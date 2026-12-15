@@ -25,7 +25,6 @@ SHOW_FPS = True          # show frames-per-second in the corner
 
 # Use the GPU if PyTorch can see it
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
-USE_HALF = DEVICE == 0   # half precision is faster on the GPU
 
 
 class Camera:
@@ -98,7 +97,7 @@ def main():
         # Every few frames: find faces with YOLO, then identify them
         if frame_count % EVERY_N_FRAMES == 0:
             result = detector(frame, imgsz=YOLO_IMG_SIZE, device=DEVICE,
-                              half=USE_HALF, verbose=False)[0]
+                              verbose=False)[0]
             boxes = result.boxes.xyxy.cpu().numpy().astype(int)
             locations = [(y1, x2, y2, x1) for x1, y1, x2, y2 in boxes]
 
