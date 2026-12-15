@@ -256,16 +256,31 @@ sudo docker info | grep -i -E "runtime|root dir"
 
 You should see `nvidia` in the runtimes list and `Docker Root Dir: /mnt/docker-storage/docker`.
 
-### 5. Clone the project
+### 5. Install Docker Compose
+
+Docker Compose runs the project from two files in the project folder (`Dockerfile` and `docker-compose.yml`), instead of a long `docker run` command. The version in Ubuntu 18.04's package list is too old, so download the current one:
 
 ```bash
-git clone https://github.com/YOUR-USERNAME/yolo-project.git ~/yolo-project
-cd ~/yolo-project
+sudo wget -O /usr/local/bin/docker-compose https://github.com/docker/compose/releases/latest/download/docker-compose-linux-aarch64
+sudo chmod +x /usr/local/bin/docker-compose
+docker-compose version
 ```
 
-Because the home folder is on the docker-storage drive (step 3d), the project is stored there automatically.
+The address must say `releases` (with an "s"); a typo gives `404 Not Found`.
 
-### 6. Download the face model
+### 6. Clone the project
+
+```bash
+cd ~
+git clone https://github.com/tcsellersberg/yolo-project.git
+cd ~/yolo-project
+ls -a
+df -h ~/yolo-project
+```
+
+`ls -a` should show `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `identify.py`, `identify_camera.py` and `README.md`. Because the home folder is on the docker-storage drive (step 3d), `df` should show `/dev/sda1` at about 916G.
+
+### 7. Download the face model
 
 Open the [yolo-face releases page](https://github.com/akanametov/yolo-face/releases), right-click `yolov11n-face.pt` under **Assets**, choose **Copy Link**, then:
 
@@ -277,17 +292,7 @@ ls -lh yolov11n-face.pt
 
 The file should be about 5 MB. If it's only a few KB, you downloaded a web page; copy the link again from the **Assets** list.
 
-Larger models (`s`, `m`, `l`) are more accurate but slower. If you use one, change `FACE_MODEL` at the top of both scripts to match. Stick to the `yolov11` and older models: the JetPack 4 Docker image may not support the newer `yolo26` models.
-
-### 7. Add known people
-
-Create a `known_faces/` folder in `~/yolo-project` with one clear, front-facing photo per person. The file name becomes the name shown on screen:
-
-```
-known_faces/
-├── alice.jpg
-└── bob.png
-```
+Stick to the `yolov11` and older models: the JetPack 4 Docker image may not support the newer `yolo26` models.
 
 ### 8. Check the webcam
 
@@ -299,44 +304,99 @@ ls /dev/video*
 
 You should see `/dev/video0`. If not, see [Troubleshooting](#troubleshooting).
 
-### 9. Create the container (first time only)
+### 9. Build the image (first time only)
 
 ```bash
-xhost +local:
-sudo docker pull ultralytics/ultralytics:latest-jetson-jetpack4
+cd ~/yolo-project
+sudo docker-compose build
 ```
 
-The download is several GB and goes to the docker-storage drive. Then type the following as **one line**:
+This downloads Ultralytics' JetPack 4 image (several GB, onto the docker-storage drive) and adds what the project needs, following the recipe in `Dockerfile`. The first build takes **an hour or more**, mostly compiling `dlib` for face_recognition. Leave the terminal open until it ends with `Image faceid-image Built`.
 
-```bash
-sudo docker run -it --ipc=host --network host --runtime=nvidia --device /dev/video0 -e DISPLAY=$DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix -v ~/yolo-project:/app -w /app --name faceid ultralytics/ultralytics:latest-jetson-jetpack4
-```
+Later builds, for example after editing the `Dockerfile`, reuse the finished steps ("Using cache") and only take minutes.
 
-| Part | What it does |
+What the project's Docker files do:
+
+| File | Purpose |
 |---|---|
-| `xhost +local:` | Allows the container to open windows on the screen |
-| `--network host` | Shares the Nano's network connection (avoids a network error on some Nano kernels) |
-| `--runtime=nvidia` | Gives the container access to the GPU |
-| `--device /dev/video0` | Gives the container access to the webcam |
-| `-e DISPLAY=...` / `-v /tmp/.X11-unix...` | Lets the live video window appear |
-| `-v ~/yolo-project:/app` | Makes the project folder (on the docker-storage drive) available inside the container as `/app` |
-| `-w /app` | Starts inside the project folder |
-| `--name faceid` | Names the container so it can be restarted later |
+| `Dockerfile` | The recipe for the `faceid-image` image: Ultralytics' Jetson image, plus face_recognition, display libraries, and the normal (non-"headless") OpenCV so the video window can open |
+| `docker-compose.yml` | How to run it: GPU access, the webcam, the screen, the project folder (mounted as `/app`), and the command `python3 identify_camera.py` |
+| `.dockerignore` | Keeps photos, model files and Git history out of the image |
 
-When it works, the prompt changes to something like `root@<hostname>:/app#`, meaning you're inside the container. The project folder stays in sync: files changed in `~/yolo-project` appear in `/app`, and the reverse.
+> Inside this container, always use **`python3`**. Plain `python` is Python 2 and fails with errors such as `No module named pathlib`.
 
-### 10. Install face_recognition (inside the container, first time only)
+### 10. Add known people
+
+Each person needs at least one clear, front-facing photo in `~/yolo-project/known_faces/`. The file name becomes the name shown on screen. The quickest way is to take the photo with the webcam (stop the program first, because only one program can use the camera at a time).
+
+Have the person face the webcam in good light, then run as **one line**, replacing `alex` with their name:
 
 ```bash
-apt-get update && apt-get install -y cmake build-essential
-pip install face_recognition
+sudo docker-compose run --rm faceid python3 -c "import cv2; c=cv2.VideoCapture(0); [c.read() for _ in range(15)]; ok,f=c.read(); print('captured' if ok else 'FAILED'); cv2.imwrite('known_faces/alex.jpg', f)"
 ```
 
-This compiles `dlib` and can take an hour or more on the Nano. It only needs to be done once, because the installed packages stay in the `faceid` container on the docker-storage drive. If you get an error about `pkg_resources`, run `pip install "setuptools<81"` and try again.
+It should print `captured`. The first 15 frames are skipped so the camera can adjust its brightness. Then fix the file's owner (the container creates it as the administrator) and check it:
 
-### 11. Final check
+```bash
+sudo chown jetson:jetson known_faces/*
+ls -l known_faces
+```
 
-Leave the container (`exit`) and confirm the system storage still has plenty of free space, and the docker-storage drive is holding the data:
+Tips:
+
+- Use one word, or an underscore, for names (`alex` or `alex_smith`).
+- **Several photos per person improve accuracy.** Name extras `alex_2.jpg`, `alex_3.jpg`, and so on (different angles and lighting help). Everything before the `_2` is treated as the same person.
+- To use a photo from another computer instead, copy it over from that computer's terminal: `scp "PATH-TO-PHOTO" jetson@NANO-IP-ADDRESS:~/yolo-project/known_faces/alex.jpg`
+- Photos must be `.jpg`, `.jpeg` or `.png`.
+- The program saves each person's face measurements in `known_faces/encodings_cache.npz` so later starts are faster. It updates automatically when photos are added or changed.
+
+### 11. Run it
+
+The video window opens on the **monitor connected to the Nano**. Someone must be logged in to the Nano's desktop.
+
+```bash
+cd ~/yolo-project
+xhost +local:
+sudo docker-compose up
+```
+
+If you're connected remotely (for example over SSH from a laptop), the terminal has no screen of its own, so point it at the Nano's screen. Note `DISPLAY` must be in capitals:
+
+```bash
+DISPLAY=:0 xhost +local:
+```
+
+To make this permanent for remote sessions, run once: `echo 'export DISPLAY=:0' >> ~/.bashrc`, then `source ~/.bashrc`.
+
+When it starts, the terminal shows:
+
+```
+YOLO running on: GPU | model: yolov11n-face.engine
+Known people: alex, kayla
+Camera: 640x480 at 30 FPS (reported)
+```
+
+Startup takes about 30–60 seconds on the Nano (loading libraries and warming up the GPU).
+
+### 12. Speed up detection with TensorRT (recommended)
+
+TensorRT is NVIDIA's optimized model format for the Jetson. Converting the face model makes face detection much faster:
+
+```bash
+cd ~/yolo-project
+sudo docker-compose run --rm faceid yolo export model=yolov11n-face.pt format=engine half=True imgsz=416 device=0
+sudo chown jetson:jetson yolov11n-face.engine
+ls -lh yolov11n-face.engine
+```
+
+The export takes about 5–15 minutes and creates `yolov11n-face.engine` (about 10 MB). A warning that `half` is deprecated is harmless. The script uses the `.engine` file automatically when it exists, and falls back to the `.pt` model otherwise.
+
+- The `imgsz=416` must match `YOLO_IMG_SIZE` in `identify_camera.py`. If you change that setting, export again with the new size.
+- The engine is built for this specific Nano and is not uploaded to GitHub (`*.engine` is in `.gitignore`). On a new Nano, run the export again.
+
+### 13. Final check
+
+Confirm the system storage still has plenty of free space, and the docker-storage drive is holding the data:
 
 ```bash
 df -h / /home /mnt/docker-storage
@@ -346,49 +406,94 @@ df -h / /home /mnt/docker-storage
 
 ## Usage
 
-### Starting the container again later
-
-Make sure the docker-storage drive is plugged in, then:
+### Starting and stopping
 
 ```bash
-xhost +local:
-sudo docker start -ai faceid
+cd ~/yolo-project
+xhost +local:              # or DISPLAY=:0 xhost +local: when connected remotely
+sudo docker-compose up
 ```
 
-Use this instead of `docker run`. Running `docker run` again creates a new container without `face_recognition` installed.
+To stop, press **q** in the video window on the Nano's screen, or **Ctrl+C** in the terminal. The terminal then prints why it stopped (for example `Stopped: q pressed`). Afterwards you can run `sudo docker-compose down` to remove the stopped container.
 
-Type `exit` to leave the container.
+Always run `docker-compose` from inside `~/yolo-project`, or it reports `no configuration file provided`. From anywhere else, use `sudo docker-compose -f ~/yolo-project/docker-compose.yml up`.
 
-### Live webcam
+### What the video shows
 
-Inside the container:
+| Box | Meaning |
+|---|---|
+| Yellow, "Checking..." | A face was found and is being identified |
+| Green, with name | A known person |
+| Red, "Unknown" | A face that doesn't match anyone in `known_faces` closely enough |
 
-```bash
-python identify_camera.py
-```
+The top-left corner shows `Video XX | Detect YY FPS | ID ZZ ms`:
 
-A window shows the live video with boxes and names. Click the window and press **q** to quit.
+- **Video**: real frames per second from the webcam (at most 30)
+- **Detect**: how many times per second faces are searched for
+- **ID**: how long identifying a face takes, in milliseconds
 
 ### Single photo
 
-Put the photo in `~/yolo-project`, then inside the container:
+Put the photo in `~/yolo-project`, then:
 
 ```bash
-python identify.py group_photo.jpg
+sudo docker-compose run --rm faceid python3 identify.py group_photo.jpg
 ```
 
 The script prints who it found and saves the labeled image as `result.jpg`.
 
+### Opening a shell inside the container
+
+```bash
+sudo docker-compose run --rm faceid bash
+```
+
+Type `exit` to leave.
+
+### Full-power mode (after each reboot)
+
+```bash
+sudo nvpmodel -q          # should say MAXN (mode 0)
+sudo nvpmodel -m 0        # switch to full power if not
+sudo jetson_clocks        # lock clocks at top speed; resets on reboot
+```
+
+Full power needs the 5V 4A barrel-jack supply. Make sure the fan is running.
+
+### Saving changes to GitHub
+
+Run `git pull` before editing, and push straight after, so the Nano and GitHub don't drift apart:
+
+```bash
+git add FILE-NAME
+git commit -m "Describe the change"
+git push
+```
+
+## How the live script works
+
+`identify_camera.py` splits the work so the video never waits:
+
+1. **Camera thread:** reads the webcam in the background and keeps only the newest frame, so old frames can't pile up and add delay.
+2. **Detection thread:** finds faces with YOLO on the GPU, up to `MAX_DETECT_FPS` times per second, and tracks each face so its name follows the person as they move.
+3. **Identification process:** works out who each face is with face_recognition, in a separate process so it can't slow down detection. New faces are checked immediately; known ones are rechecked every `RECOGNIZE_EVERY_S` seconds. Only the face area is sent, not the whole picture.
+4. **Main loop:** shows each new camera frame with the latest boxes and names.
+
 ## Tuning
 
-These settings are at the top of each script.
+These settings are at the top of `identify_camera.py`. After changing one, restart with `sudo docker-compose up`.
 
-| Setting | Script | What to change |
+| Setting | Default | What it does |
 |---|---|---|
-| `TOLERANCE` | both | Mixes people up → lower it (e.g. `0.45`). Misses known people → raise it (up to `0.6`). |
-| `EVERY_N_FRAMES` | camera | Video is choppy → raise it (e.g. `10`). Names lag behind movement → lower it (e.g. `3`). |
-| `CAMERA` | camera | Wrong camera opens → change `0` to `1`. |
-| `FACE_MODEL` | both | Set this to match the model file name if you use a larger model. |
+| `TOLERANCE` | `0.45` | How close a face must be to a known person to match. Lower = stricter. Raise (up to `0.6`) if known people show as Unknown. |
+| `MIN_MARGIN` | `0.06` | The closest person must beat the next-closest person by at least this much, otherwise the face shows as Unknown instead of guessing. Raise it if two people get mixed up. |
+| `DEBUG_DISTANCES` | `False` | `True` prints each face's distance to every known person in the terminal, to help tune the two settings above. |
+| `MAX_DETECT_FPS` | `25` | Cap on face detection speed. Lower it if the video stutters; raise it if boxes trail behind moving people. |
+| `RECOGNIZE_EVERY_S` | `1.0` | How often known faces are re-identified, in seconds. New faces are always checked at once. |
+| `YOLO_IMG_SIZE` | `416` | YOLO's internal image size. `320` is faster but misses smaller or farther faces. Must match the TensorRT export size. |
+| `FRAME_WIDTH` / `FRAME_HEIGHT` | `640` / `480` | Webcam resolution. Smaller is faster. |
+| `CAMERA` | `0` | Webcam device number. Change to `1` if the wrong camera opens. |
+| `SHOW_STATS` | `True` | Show the speed readout in the corner. |
 
 ## Adding the Arducam ToF camera (planned)
 
@@ -428,9 +533,11 @@ cat /etc/nv_tegra_release
 
 The first line should read `R32 (release), REVISION: 7.1` or higher (R32.7.1 = JetPack 4.6.1). If it's lower, the Yahboom image may need updating first. Arducam also recommends a fresh install, so expect possible conflicts on a system that already has other camera drivers.
 
+**Result:** R32.7.3 (JetPack 4.6.3) — meets the requirement. Arducam's install script downloads a driver for the exact system version; if it reports that R32.7.3 is unsupported, stop and investigate before continuing.
+
 ### T2. Connect the camera
 
-1. **Shut down the Nano and unplug its power** before connecting anything.
+1. Stop the program (`sudo docker-compose down`), run `sudo shutdown now`, then **unplug the Nano's power** before connecting anything.
 2. Lift the plastic catch on the Nano's MIPI CSI camera connector, insert the ribbon cable fully, and push the catch back down to lock it.
 3. Connect the camera's 2-pin power cable to the Nano's 40-pin header: **red to 5V** (pin 2 or 4) and **black to GND** (pin 6). Check the Yahboom pinout diagram before connecting.
 4. Mount the ToF camera **right next to the webcam, pointing the same direction**, as close together as possible.
@@ -475,26 +582,21 @@ Record which device is the ToF camera and which is the webcam. The ToF camera ma
 
 *Record here: exact example command used, and the device numbers.*
 
-### T5. Recreate the container with both cameras
+### T5. Give the container both cameras
 
-The `faceid` container only has access to the webcam's device. A container's devices can't be changed after it's created, so it has to be recreated. To avoid reinstalling face_recognition (the hour-long step), save the current container as an image first:
+Open `docker-compose.yml` and add the ToF camera under `devices:`, using the device numbers from T4. For example, if the ToF camera took `/dev/video0` and the webcam moved to `/dev/video1`:
 
-```bash
-sudo docker commit faceid faceid-image
-sudo docker rm faceid
+```yaml
+    devices:
+      - /dev/video0:/dev/video0    # ToF camera
+      - /dev/video1:/dev/video1    # webcam
 ```
 
-Then create the new container from that image, with **both** devices. Type as one line, using the device numbers from T4:
-
-```bash
-sudo docker run -it --ipc=host --network host --runtime=nvidia --device /dev/video0 --device /dev/video1 -e DISPLAY=$DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix -v ~/yolo-project:/app -w /app --name faceid faceid-image
-```
-
-If the webcam moved to a different device number, change `CAMERA` at the top of `identify_camera.py` to match (for example `CAMERA = 1`).
+If the webcam moved to a different device number, change `CAMERA` at the top of `identify_camera.py` to match (for example `CAMERA = 1`). The next `sudo docker-compose up` picks up the change automatically; nothing needs reinstalling.
 
 ### T6. Install the ToF Python SDK inside the container
 
-Follow the Python instructions in the [Arducam_tof_camera repository](https://github.com/ArduCAM/Arducam_tof_camera) inside the container, and confirm Arducam's Python example works there.
+First test the Python instructions from the [Arducam_tof_camera repository](https://github.com/ArduCAM/Arducam_tof_camera) in a temporary shell (`sudo docker-compose run --rm faceid bash`), and confirm Arducam's Python example works there. Changes made in that shell are lost when it closes, so once the commands work, add them to the `Dockerfile` (above `WORKDIR /app`) and run `sudo docker-compose build`.
 
 *Record here: exact install commands that worked inside the container.*
 
@@ -526,11 +628,11 @@ Order to build and test:
 
 ### Progress checklist
 
-- [ ] T1. JetPack version checked (4.6.1 or later)
+- [x] T1. JetPack version checked (R32.7.3 / JetPack 4.6.3)
 - [ ] T2. Camera connected and mounted
 - [ ] T3. Driver and SDK installed on the Nano
 - [ ] T4. Arducam example works; device numbers recorded
-- [ ] T5. Container recreated with both cameras
+- [ ] T5. Both cameras added to `docker-compose.yml`
 - [ ] T6. ToF Python SDK works inside the container
 - [ ] T7. Cameras calibrated
 - [ ] T8. Distance limit, spoof check and dark detection added and tuned
@@ -555,7 +657,7 @@ sudo systemctl start docker
 sudo docker info | grep -i "root dir"
 ```
 
-The existing `faceid` container moves along with Docker's data, so `face_recognition` doesn't need reinstalling. Test with `sudo docker start -ai faceid` and `python identify_camera.py`. Once everything works, free up the system storage (and optionally the old home folder, [step 3e](#3e-free-up-the-old-home-folder-optional)):
+Images move along with Docker's data, so nothing needs rebuilding. Test with `cd ~/yolo-project` and `sudo docker-compose up`. Once everything works, free up the system storage (and optionally the old home folder, [step 3e](#3e-free-up-the-old-home-folder-optional)):
 
 ```bash
 sudo rm -rf /var/lib/docker
@@ -595,21 +697,53 @@ Not enough power for the Nano, webcam and drive together. Use the 5V 4A barrel-j
 
 Usually the system storage filled up. Re-flash the SD card and follow the setup from step 1. Check `df -h /` and `sudo docker info | grep -i "root dir"` to make sure Docker is using the docker-storage drive.
 
-**`docker: invalid reference format`**
-
-The `docker run` command was split incorrectly. Type it as one line with no `\` characters.
-
 **`Unknown runtime specified nvidia`**
 
 Docker isn't set up for the GPU. Follow [step 4](#4-set-up-docker-gpu-and-storage-on-the-docker-storage-drive).
 
 **`failed to create endpoint ... operation not supported`**
 
-Add `--network host` to the `docker run` command (already included in step 9). If it still fails, run `sudo reboot` and try again.
+The Nano's kernel doesn't support Docker's normal networking. `docker-compose.yml` already uses `network_mode: host` to avoid this. If it still appears, run `sudo reboot` and try again.
 
 **`Conflict. The container name "/faceid" is already in use`**
 
-A previous attempt left a container behind. Remove it with `sudo docker rm faceid` and run step 9 again. You will need to repeat step 10 as well.
+An old container (for example from a `docker run` command) has the same name. Remove it with `sudo docker rm faceid`, then run `sudo docker-compose up` again.
+
+**`no configuration file provided: not found`**
+
+You're not in the project folder. Run `cd ~/yolo-project` first.
+
+**`xhost: unable to open display ""`**
+
+You're connected remotely, so the terminal has no screen. Use `DISPLAY=:0 xhost +local:` (`DISPLAY` must be in capitals). If it then says `unable to open display ":0"`, nobody is logged in to the Nano's desktop; log in on the Nano's own screen.
+
+**`ImportError: No module named pathlib`**
+
+The script was run with Python 2. Use `python3`, and check the last line of `docker-compose.yml` says `command: python3 identify_camera.py`.
+
+**`The function is not implemented. Rebuild the library with Windows, GTK+ 2.x or Cocoa support`**
+
+OpenCV inside the image is the "headless" version, which can't open windows. The `Dockerfile` replaces it with the normal version; make sure it contains the "Display libraries" and "Replace headless OpenCV" steps, then run `sudo docker-compose build`.
+
+**The program starts, then stops straight away with `exited with code 0`**
+
+Check the end of the output for a `Stopped:` line explaining why. Also check the script is complete: `wc -l identify_camera.py` should show over 300 lines. A shortened copy (for example a hand-typed one) can end early without an error.
+
+**`the attribute 'version' is obsolete`**
+
+Harmless warning from a newer Docker Compose. Delete the `version:` line from the top of `docker-compose.yml` to remove it.
+
+**`git pull` says local changes would be overwritten**
+
+A file was edited on the Nano and on GitHub. Check what changed with `git diff FILE-NAME`. To keep the Nano's version, commit and push it first (`git add`, `git commit`, `git push`), then pull. To discard the Nano's edit, run `git checkout -- FILE-NAME`, then pull.
+
+**A known person shows as Unknown, or two people get mixed up**
+
+Add more photos of each person (`name_2.jpg`, `name_3.jpg`) in good, even light, then tune `TOLERANCE` and `MIN_MARGIN` (see [Tuning](#tuning)). Setting `DEBUG_DISTANCES = True` shows the numbers behind each decision.
+
+**A photo was saved but doesn't appear in `known_faces`**
+
+When working remotely, files saved through the laptop's browser stay on the laptop. Copy them with `scp` (see [step 10](#10-add-known-people)), or capture the photo with the webcam command. Also check `Warning: no face found in ...` in the startup output: that photo needs to be clearer and more front-facing.
 
 **`/dev/video0` doesn't exist**
 
@@ -620,11 +754,11 @@ A previous attempt left a container behind. Remove it with `sudo docker rm facei
 
 **"Could not open the webcam" inside the container**
 
-The container was created before the webcam was connected, or the camera is on a different device number. Check `ls /dev/video*` on the Nano. If the number changed, remove the container with `sudo docker rm faceid` and repeat steps 9 and 10 with the right device.
+The webcam isn't plugged in, another program is using it, or it's on a different device number. Check `ls /dev/video*` on the Nano. If the number changed, update the `devices:` line in `docker-compose.yml` and `CAMERA` in `identify_camera.py`. Only one program can use the camera at a time, so stop any other running copy first.
 
 **The video window doesn't appear**
 
-Run `xhost +local:` on the Nano (outside the container) before starting the container.
+Run `xhost +local:` on the Nano (outside the container) before `sudo docker-compose up`. When connected remotely, use `DISPLAY=:0 xhost +local:`. The window appears on the Nano's own monitor, not the remote computer.
 
 ## Project structure
 
@@ -638,22 +772,28 @@ On the docker-storage drive (`/mnt/docker-storage`):
         └── yolo-project/             # the project (~/yolo-project)
             ├── identify.py           # identify people in a single photo
             ├── identify_camera.py    # identify people live from the webcam
+            ├── Dockerfile            # recipe for the faceid-image Docker image
+            ├── docker-compose.yml    # how to run it (GPU, webcam, screen, project folder)
+            ├── .dockerignore         # keeps photos and models out of the image
             ├── requirements.txt      # Python packages from the original LattePanda setup (not used on the Jetson)
             ├── README.md
             ├── .gitignore
             ├── yolov11n-face.pt      # face model (download, not in Git)
+            ├── yolov11n-face.engine  # TensorRT version, built on this Nano (not in Git)
             └── known_faces/          # photos of known people (not in Git)
+                └── encodings_cache.npz   # saved face measurements, created automatically
 ```
 
-`known_faces/`, `*.pt` and `result.jpg` are listed in `.gitignore` so they aren't uploaded.
+`known_faces/`, `*.pt`, `*.engine` and `result.jpg` are listed in `.gitignore` so they aren't uploaded.
 
 ## Project history
 
 1. **LattePanda (Debian):** first version, using a Python virtual environment. Live webcam recognition had too much latency.
 2. **First Yahboom Jetson Nano:** moved for GPU acceleration, with Docker solving the Python version problem. The system was running from the module's built-in storage instead of the SD card; installing the Docker image filled it, and the Nano boot-looped on restart.
 3. **Second Yahboom Jetson Nano:** still using Yahboom's OS.
-4. **Seagate 1 TB external drive added:** current setup. The whole home folder (including the project) and all Docker data live on the external drive, so the system storage only holds the operating system.
-5. **Arducam ToF camera (planned):** adding depth sensing alongside the webcam to ignore people in the background, catch photo or screen spoofs, and detect people in the dark.
+4. **Seagate 1 TB external drive added:** the whole home folder (including the project) and all Docker data live on the external drive, so the system storage only holds the operating system.
+5. **Docker Compose and performance tuning:** current setup. The long `docker run` command was replaced by `Dockerfile` and `docker-compose.yml`. The face model was converted to TensorRT, and the live script was restructured (background camera, detection and identification) to reduce lag. Matching was made stricter, with support for several photos per person.
+6. **Arducam ToF camera (planned):** adding depth sensing alongside the webcam to ignore people in the background, catch photo or screen spoofs, and detect people in the dark.
 
 ## Privacy and licensing
 
