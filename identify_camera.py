@@ -19,7 +19,7 @@ from ultralytics import YOLO
 # ---------------------------------------------------------------------------
 # SETTINGS
 # ---------------------------------------------------------------------------
-FACE_MODEL = "yolov11n-face.engine" if Path("yolov11n-face.engine").exists() else "yolov11n-face.pt"   # use "yolov11n-face.engine" after a TensorRT export
+FACE_MODEL = "yolov11n-face.engine" if Path("yolov11n-face.engine").exists() else "yolov11n-face.pt"
 KNOWN_DIR = Path("known_faces")
 TOLERANCE = 0.5            # lower = stricter matching
 CAMERA = 0                 # webcam device number (/dev/video0)
