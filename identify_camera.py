@@ -27,7 +27,7 @@ FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
 YOLO_IMG_SIZE = 416        # 320 is faster, 640 more accurate
 RECOGNIZE_EVERY_S = 0.5    # re-identify faces at most this often (seconds)
-MAX_DETECT_FPS = 5        # cap on face detection speed; frees the processor for smooth video
+MAX_DETECT_FPS = 20        # cap on face detection speed; frees the processor for smooth video
 SHOW_STATS = True          # show camera and detection speed in the corner
 
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
