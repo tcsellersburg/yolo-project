@@ -1,20 +1,21 @@
 # Live face identification from a webcam (low-latency version for the Jetson Nano).
 # Run:  python3 identify_camera.py      Press q in the video window (or Ctrl+C) to quit.
 #
-# Three parts run at the same time so the video never waits:
-#   1. Camera thread   - keeps only the newest webcam frame
-#   2. Worker thread   - finds faces (YOLO, GPU) and identifies them (face_recognition)
-#   3. Main loop       - shows each new frame with the latest boxes and names
+# The work is split so nothing waits on anything else:
+#   1. Camera thread         - keeps only the newest webcam frame
+#   2. Detection thread      - finds faces with YOLO on the GPU, many times per second
+#   3. Identification process - works out WHO each face is (face_recognition, on the CPU),
+#                               in a separate process so it never slows down detection
+#   4. Main loop             - shows each new frame with the latest boxes and names
 
+import multiprocessing as mp
+import queue
 import threading
 import time
 from pathlib import Path
 
 import cv2
-import face_recognition
 import numpy as np
-import torch
-from ultralytics import YOLO
 
 # ---------------------------------------------------------------------------
 # SETTINGS
@@ -22,19 +23,85 @@ from ultralytics import YOLO
 # TensorRT engine (faster on the Jetson) if it has been exported, otherwise the regular model
 FACE_MODEL = "yolov11n-face.engine" if Path("yolov11n-face.engine").exists() else "yolov11n-face.pt"
 KNOWN_DIR = Path("known_faces")
+CACHE_FILE = KNOWN_DIR / "encodings_cache.npz"   # saved face measurements for faster startup
 TOLERANCE = 0.5            # lower = stricter matching
 CAMERA = 0                 # webcam device number (/dev/video0)
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
-YOLO_IMG_SIZE = 416        # 320 is faster, 640 more accurate
-RECOGNIZE_EVERY_S = 0.5    # re-identify faces at most this often (seconds)
-MAX_DETECT_FPS = 15        # cap on face detection speed; frees the processor for smooth video
-SHOW_STATS = True          # show camera and detection speed in the corner
+YOLO_IMG_SIZE = 416        # must match the size used for the TensorRT export
+MAX_DETECT_FPS = 25        # cap on face detection speed
+RECOGNIZE_EVERY_S = 1.0    # re-check who each face is this often (new faces are checked at once)
+SHOW_STATS = True          # show speeds in the corner
 
-DEVICE = 0 if torch.cuda.is_available() else "cpu"
 CHECKING = "Checking..."   # label shown while a new face is being identified
 
 
+# ---------------------------------------------------------------------------
+# KNOWN FACES (with a cache so startup doesn't re-measure every photo)
+# ---------------------------------------------------------------------------
+def load_known_faces():
+    import face_recognition
+
+    files = sorted(p for p in KNOWN_DIR.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+    signature = [f"{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size}" for p in files]
+
+    # Reuse saved measurements if the photos haven't changed
+    if CACHE_FILE.exists():
+        try:
+            data = np.load(CACHE_FILE, allow_pickle=False)
+            if [str(s) for s in data["signature"]] == signature:
+                return [str(n) for n in data["names"]], list(data["encodings"])
+        except Exception:
+            pass
+
+    names, encodings = [], []
+    for path in files:
+        found = face_recognition.face_encodings(face_recognition.load_image_file(path))
+        if not found:
+            print(f"Warning: no face found in {path.name}, skipping", flush=True)
+            continue
+        names.append(path.stem)
+        encodings.append(found[0])
+
+    try:
+        np.savez(CACHE_FILE, signature=np.array(signature), names=np.array(names),
+                 encodings=np.array(encodings))
+    except Exception as e:
+        print("Note: could not save face cache:", e, flush=True)
+    return names, encodings
+
+
+# ---------------------------------------------------------------------------
+# IDENTIFICATION PROCESS (runs separately so it can't slow down detection)
+# ---------------------------------------------------------------------------
+def identify_process(requests, results):
+    import face_recognition
+
+    names, encodings = load_known_faces()
+    results.put(("ready", names))
+
+    while True:
+        request = requests.get()
+        if request is None:
+            break
+        request_id, items = request
+        start = time.time()
+        answers = []
+        for track_id, crop, loc in items:
+            found = face_recognition.face_encodings(crop, known_face_locations=[loc])
+            name = "Unknown"
+            if found and encodings:
+                distances = face_recognition.face_distance(encodings, found[0])
+                best = int(distances.argmin())
+                if distances[best] <= TOLERANCE:
+                    name = names[best]
+            answers.append((track_id, name))
+        results.put(("result", request_id, answers, time.time() - start))
+
+
+# ---------------------------------------------------------------------------
+# CAMERA
+# ---------------------------------------------------------------------------
 class Camera:
     """Reads the webcam in the background, keeping only the newest frame."""
 
@@ -63,7 +130,6 @@ class Camera:
                     self.frame, self.frame_id = frame, self.frame_id + 1
 
     def read(self):
-        """Returns (frame_id, frame). frame_id only changes when a new frame arrives."""
         with self.lock:
             return self.frame_id, self.frame
 
@@ -73,53 +139,61 @@ class Camera:
         self.cap.release()
 
 
-class FaceWorker:
-    """Finds and identifies faces in the background, so the video never waits."""
+# ---------------------------------------------------------------------------
+# DETECTION THREAD (+ simple tracking so names follow people between checks)
+# ---------------------------------------------------------------------------
+def center(loc):
+    top, right, bottom, left = loc
+    return np.array([(left + right) / 2.0, (top + bottom) / 2.0])
 
-    def __init__(self, camera, known_names, known_encodings):
+
+class FaceWorker:
+    def __init__(self, camera, detector, device, requests, results):
         self.camera = camera
-        self.known_names = known_names
-        self.known_encodings = known_encodings
-        self.detector = YOLO(FACE_MODEL)
-        self.results = []              # list of ((top, right, bottom, left), name)
+        self.detector = detector
+        self.device = device
+        self.requests = requests
+        self.results_q = results
+        self.tracks = []            # list of {"id", "loc", "name"}
+        self.next_id = 0
+        self.display = []           # what the main loop draws: [(loc, name)]
         self.detect_fps = 0.0
-        self.last_start = 0.0
+        self.id_ms = 0.0
         self.lock = threading.Lock()
         self.running = True
         threading.Thread(target=self._run, daemon=True).start()
 
-    def _identify(self, rgb, locations):
-        names = []
-        encodings = face_recognition.face_encodings(rgb, known_face_locations=locations)
-        for enc in encodings:
-            name = "Unknown"
-            if self.known_encodings:
-                distances = face_recognition.face_distance(self.known_encodings, enc)
-                best = distances.argmin()
-                if distances[best] <= TOLERANCE:
-                    name = self.known_names[best]
-            names.append(name)
-        return names
+    def _update_tracks(self, locations):
+        """Match each new box to the nearest existing face, so its name carries over."""
+        new_tracks, used = [], set()
+        for loc in locations:
+            width = max(loc[1] - loc[3], 1)
+            best, best_dist = None, float("inf")
+            for i, t in enumerate(self.tracks):
+                if i in used:
+                    continue
+                d = np.linalg.norm(center(loc) - center(t["loc"]))
+                if d < best_dist:
+                    best, best_dist = i, d
+            if best is not None and best_dist < width:
+                used.add(best)
+                new_tracks.append({"id": self.tracks[best]["id"], "loc": loc,
+                                   "name": self.tracks[best]["name"]})
+            else:
+                new_tracks.append({"id": self.next_id, "loc": loc, "name": CHECKING})
+                self.next_id += 1
+        self.tracks = new_tracks
 
     @staticmethod
-    def _center(loc):
+    def _crop(frame_rgb, loc):
+        """Cut out the face with a margin, and give its position inside the crop."""
         top, right, bottom, left = loc
-        return np.array([(left + right) / 2, (top + bottom) / 2])
-
-    def _carry_names(self, locations, previous):
-        """Between identifications, give each box the name of the nearest
-        previous box, so names follow people as they move."""
-        names = []
-        for loc in locations:
-            name = "Unknown"
-            if previous:
-                dists = [np.linalg.norm(self._center(loc) - self._center(p)) for p, _ in previous]
-                i = int(np.argmin(dists))
-                width = loc[1] - loc[3]
-                if dists[i] < width:          # close enough to be the same person
-                    name = previous[i][1]
-            names.append(name)
-        return names
+        h, w = frame_rgb.shape[:2]
+        mx, my = (right - left) // 4, (bottom - top) // 4
+        x1, y1 = max(left - mx, 0), max(top - my, 0)
+        x2, y2 = min(right + mx, w), min(bottom + my, h)
+        crop = np.ascontiguousarray(frame_rgb[y1:y2, x1:x2])
+        return crop, (top - y1, right - x1, bottom - y1, left - x1)
 
     def _run(self):
         try:
@@ -129,78 +203,109 @@ class FaceWorker:
             traceback.print_exc()
 
     def _loop(self):
-        last_id, last_recognize = -1, 0.0
-        previous = []
+        last_frame_id = -1
+        last_start = 0.0
+        pending, request_id, last_request = False, 0, 0.0
+
         while self.running:
-            # Cap the detection rate so the video and camera threads get processor time.
-            # Waiting happens before reading, so detection always uses the newest frame.
-            wait = (1.0 / MAX_DETECT_FPS) - (time.time() - self.last_start)
+            # Cap the detection rate (wait first, so detection uses the newest frame)
+            wait = (1.0 / MAX_DETECT_FPS) - (time.time() - last_start)
             if wait > 0:
                 time.sleep(wait)
 
             frame_id, frame = self.camera.read()
-            if frame is None or frame_id == last_id:
+            if frame is None or frame_id == last_frame_id:
                 time.sleep(0.002)
                 continue
-            last_id = frame_id
-            start = time.time()
-            self.last_start = start
+            last_frame_id = frame_id
+            last_start = time.time()
 
-            result = self.detector(frame, imgsz=YOLO_IMG_SIZE, device=DEVICE, verbose=False)[0]
+            # 1. Find faces (GPU)
+            result = self.detector(frame, imgsz=YOLO_IMG_SIZE, device=self.device, verbose=False)[0]
             boxes = result.boxes.xyxy.cpu().numpy().astype(int)
             locations = [(y1, x2, y2, x1) for x1, y1, x2, y2 in boxes]
+            self._update_tracks(locations)
+            detect_time = time.time() - last_start
 
+            # 2. Collect any finished identifications
             now = time.time()
-            if not locations:
-                names = []
-            elif (now - last_recognize >= RECOGNIZE_EVERY_S
-                  or len(locations) != len(previous)):
-                # Show the boxes straight away, before the slower identification step
-                quick = self._carry_names(locations, previous)
-                quick = [n if n != "Unknown" else CHECKING for n in quick]
-                with self.lock:
-                    self.results = list(zip(locations, quick))
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                names = self._identify(rgb, locations)
-                last_recognize = now
-            else:
-                names = self._carry_names(locations, previous)
+            try:
+                while True:
+                    msg = self.results_q.get_nowait()
+                    if msg[0] == "result":
+                        _, rid, answers, took = msg
+                        names = dict(answers)
+                        for t in self.tracks:
+                            if t["id"] in names:
+                                t["name"] = names[t["id"]]
+                        pending = False
+                        self.id_ms = 0.8 * self.id_ms + 0.2 * took * 1000
+            except queue.Empty:
+                pass
+            if pending and now - last_request > 5:     # give up on a lost request
+                pending = False
 
-            previous = list(zip(locations, names))
-            elapsed = time.time() - start
+            # 3. Ask the identification process about faces, without waiting for the answer
+            needs_check = any(t["name"] == CHECKING for t in self.tracks)
+            if (self.tracks and not pending
+                    and (needs_check or now - last_request >= RECOGNIZE_EVERY_S)):
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                items = []
+                for t in self.tracks:
+                    crop, loc = self._crop(rgb, t["loc"])
+                    items.append((t["id"], crop, loc))
+                try:
+                    self.requests.put_nowait((request_id, items))
+                    pending, last_request = True, now
+                    request_id += 1
+                except queue.Full:
+                    pass
+
             with self.lock:
-                self.results = previous
-                self.detect_fps = 0.8 * self.detect_fps + 0.2 * (1.0 / max(elapsed, 1e-6))
+                self.display = [(t["loc"], t["name"]) for t in self.tracks]
+                self.detect_fps = 0.8 * self.detect_fps + 0.2 * (1.0 / max(detect_time, 1e-6))
 
     def latest(self):
         with self.lock:
-            return list(self.results), self.detect_fps
+            return list(self.display), self.detect_fps, self.id_ms
 
     def stop(self):
         self.running = False
 
 
-def load_known_faces():
-    names, encodings = [], []
-    for path in sorted(KNOWN_DIR.iterdir()):
-        if path.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-            continue
-        found = face_recognition.face_encodings(face_recognition.load_image_file(path))
-        if not found:
-            print(f"Warning: no face found in {path.name}, skipping")
-            continue
-        names.append(path.stem)
-        encodings.append(found[0])
-    return names, encodings
-
-
+# ---------------------------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------------------------
 def main():
-    known_names, known_encodings = load_known_faces()
-    print("Known people:", ", ".join(known_names), flush=True)
-    print("YOLO running on:", "GPU" if DEVICE == 0 else "CPU", flush=True)
+    # Start identification first, so it loads the known faces while YOLO loads
+    ctx = mp.get_context("spawn")
+    requests, results = ctx.Queue(maxsize=1), ctx.Queue()
+    id_proc = ctx.Process(target=identify_process, args=(requests, results), daemon=True)
+    id_proc.start()
+
+    import torch
+    from ultralytics import YOLO
+
+    device = 0 if torch.cuda.is_available() else "cpu"
+    print("YOLO running on:", "GPU" if device == 0 else "CPU", "| model:", FACE_MODEL, flush=True)
+    detector = YOLO(FACE_MODEL, task="detect")
+    # Warm up the GPU now, so the first real detection isn't slow
+    detector(np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), np.uint8),
+             imgsz=YOLO_IMG_SIZE, device=device, verbose=False)
+
+    # Wait for the identification process to finish loading known faces
+    while True:
+        try:
+            msg = results.get(timeout=1)
+            if msg[0] == "ready":
+                print("Known people:", ", ".join(msg[1]), flush=True)
+                break
+        except queue.Empty:
+            if not id_proc.is_alive():
+                raise SystemExit("Identification process failed to start")
 
     cam = Camera(CAMERA, FRAME_WIDTH, FRAME_HEIGHT)
-    worker = FaceWorker(cam, known_names, known_encodings)
+    worker = FaceWorker(cam, detector, device, requests, results)
 
     window = "Face ID (press q to quit)"
     cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
@@ -212,18 +317,17 @@ def main():
         while True:
             frame_id, frame = cam.read()
             if frame is None or frame_id == last_id:
-                time.sleep(0.002)          # wait for the next camera frame
+                time.sleep(0.002)
                 continue
             last_id = frame_id
             frame = frame.copy()
 
-            # Real frames per second shown on screen (new camera frames only)
             now = time.time()
             cam_fps = 0.9 * cam_fps + 0.1 * (1.0 / max(now - last_time, 1e-6))
             last_time = now
 
-            results, detect_fps = worker.latest()
-            for (top, right, bottom, left), name in results:
+            display, detect_fps, id_ms = worker.latest()
+            for (top, right, bottom, left), name in display:
                 if name == CHECKING:
                     color = (0, 200, 255)          # yellow: still identifying
                 elif name == "Unknown":
@@ -235,12 +339,11 @@ def main():
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
             if SHOW_STATS:
-                cv2.putText(frame, f"Video {cam_fps:.0f} FPS | Detect {detect_fps:.0f} FPS",
-                            (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+                cv2.putText(frame, f"Video {cam_fps:.0f} | Detect {detect_fps:.0f} FPS | ID {id_ms:.0f} ms",
+                            (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2)
 
             cv2.imshow(window, frame)
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q"):
+            if cv2.waitKey(1) & 0xFF == ord("q"):
                 reason = "q pressed"
                 break
     except KeyboardInterrupt:
@@ -248,6 +351,10 @@ def main():
     finally:
         print("Stopped:", reason, flush=True)
         worker.stop()
+        try:
+            requests.put_nowait(None)
+        except Exception:
+            pass
         cam.release()
         cv2.destroyAllWindows()
 
