@@ -27,10 +27,11 @@ FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
 YOLO_IMG_SIZE = 416        # 320 is faster, 640 more accurate
 RECOGNIZE_EVERY_S = 0.5    # re-identify faces at most this often (seconds)
-MAX_DETECT_FPS = 20        # cap on face detection speed; frees the processor for smooth video
+MAX_DETECT_FPS = 15        # cap on face detection speed; frees the processor for smooth video
 SHOW_STATS = True          # show camera and detection speed in the corner
 
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
+CHECKING = "Checking..."   # label shown while a new face is being identified
 
 
 class Camera:
@@ -153,6 +154,11 @@ class FaceWorker:
                 names = []
             elif (now - last_recognize >= RECOGNIZE_EVERY_S
                   or len(locations) != len(previous)):
+                # Show the boxes straight away, before the slower identification step
+                quick = self._carry_names(locations, previous)
+                quick = [n if n != "Unknown" else CHECKING for n in quick]
+                with self.lock:
+                    self.results = list(zip(locations, quick))
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 names = self._identify(rgb, locations)
                 last_recognize = now
@@ -217,7 +223,12 @@ def main():
 
             results, detect_fps = worker.latest()
             for (top, right, bottom, left), name in results:
-                color = (0, 200, 0) if name != "Unknown" else (0, 0, 255)
+                if name == CHECKING:
+                    color = (0, 200, 255)          # yellow: still identifying
+                elif name == "Unknown":
+                    color = (0, 0, 255)            # red: not recognised
+                else:
+                    color = (0, 200, 0)            # green: known person
                 cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
                 cv2.putText(frame, name, (left, max(top - 8, 15)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
